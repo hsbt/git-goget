@@ -31,6 +31,22 @@ ACCEPTED=""
 
 trap 'fail "Unexpected error on line $LINENO ($?)"' ERR
 
+# Apple's git can lag behind upstream security fixes, and "git goget" run by it puts
+# it first on PATH. Homebrew's exec path holds git and nothing that shadows another
+# tool. Everything started from here inherits it.
+case "$(command -v git)" in
+  /usr/bin/git | /Library/Developer/* | /Applications/Xcode*)
+    for brew_git in /opt/homebrew/opt/git/libexec/git-core /usr/local/opt/git/libexec/git-core; do
+      if [ -x "$brew_git/git" ]; then
+        export PATH="$brew_git:$PATH"
+        # Set by "git goget", it would send this git to Apple's subcommands.
+        unset GIT_EXEC_PATH
+        break
+      fi
+    done
+    ;;
+esac
+
 # Check if required commands exist
 if ! command -v git >/dev/null 2>&1; then
   echo "Error: git command not found" >&2
