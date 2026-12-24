@@ -25,6 +25,9 @@ EXIT_AUDIT_BROKEN=70
 HELD_REF=refs/goget/held
 BASE_REF=refs/goget/base
 
+# Marks a clone from here on until its first checkout has finished.
+CLONE_REF=refs/goget/clone
+
 # The command from git config goget.audit, and the commit --accept lets through.
 AUDIT=""
 ACCEPTED=""
@@ -104,13 +107,19 @@ audit() {
 clear_held() {
   git update-ref -d "$HELD_REF"
   git update-ref -d "$BASE_REF"
+  git update-ref -d "$CLONE_REF"
 }
 
-# A clone that was held has never been checked out, so it has no index yet.
+is_unfinished_clone() {
+  git rev-parse -q --verify "$CLONE_REF" > /dev/null
+}
+
+# Starts over when an earlier run was killed halfway through the checkout.
 populate_clone() {
   local new="$1"
   audit "$PWD" "" "$new"
-  git read-tree -m -u "$(git hash-object -t tree /dev/null)" "$new" || return 1
+  rm -f "$(git rev-parse --git-path index.lock)"
+  git read-tree --reset -u "$(git hash-object -t tree /dev/null)" "$new" || return 1
   git update-ref HEAD "$new"
   clear_held
 }
@@ -118,18 +127,22 @@ populate_clone() {
 # What git pull does, with the audit between the fetch and the checkout. Local
 # commits are rebased onto the upstream.
 audited_pull() {
-  local base="" new="" fork=""
+  local base="" new="" fork="" onto=()
 
-  base=$(git rev-parse -q --verify "$BASE_REF" || git rev-parse -q --verify '@{upstream}') || base=""
+  # The fork point finds the old upstream even if something else fetched since.
+  base=$(git rev-parse -q --verify "$BASE_REF" ||
+         git merge-base --fork-point '@{upstream}' HEAD 2> /dev/null ||
+         git rev-parse -q --verify '@{upstream}') || base=""
   if [ -z "$ACCEPTED" ]; then
-    git fetch 2>&1 || return 1
+    # A tracking ref left behind by a renamed branch would look up to date.
+    git fetch --prune 2>&1 || return 1
   fi
   if ! new=$(git rev-parse -q --verify '@{upstream}'); then
     echo "No upstream branch to update from"
     return 1
   fi
 
-  if [ ! -e "$(git rev-parse --git-path index)" ]; then
+  if is_unfinished_clone; then
     populate_clone "$new"
     return
   fi
@@ -140,17 +153,25 @@ audited_pull() {
   fi
 
   # The recorded base matters only when the upstream dropped commits this
-  # checkout has. Otherwise the fork point says what is already here.
+  # checkout has. Otherwise the merge base says what is already here.
   fork=$(git merge-base HEAD "$new") || fork=""
-  if [ -z "$base" ] || ! git merge-base --is-ancestor "$base" HEAD ||
-     { [ -n "$fork" ] && git merge-base --is-ancestor "$base" "$fork"; }; then
-    base="${fork:-$(git rev-parse HEAD)}"
+  if [ -n "$base" ] && git merge-base --is-ancestor "$base" HEAD &&
+     { [ -z "$fork" ] || ! git merge-base --is-ancestor "$base" "$fork"; }; then
+    onto=(--onto "$new" "$base")
+  elif [ -n "$fork" ]; then
+    base="$fork"
+    onto=("$new")
+  else
+    skip_local_work "a history unrelated to the remote" "$PWD"
   fi
 
   git update-ref "$BASE_REF" "$base"
   audit "$PWD" "$base" "$new"
 
-  if ! git rebase -q --onto "$new" "$base" 2>&1; then
+  # Only a rewritten upstream needs --onto, which cannot tell that a local commit
+  # was merged upstream under another id.
+  if ! { git merge-base --is-ancestor HEAD "$new" && git merge -q --ff-only "$new" 2>&1; } &&
+     ! git rebase -q "${onto[@]}" 2>&1; then
     git rebase --abort > /dev/null 2>&1 || true
     return 1
   fi
@@ -172,7 +193,7 @@ update_checkout() {
 recover_moved_default_branch() {
   local dest_dir="$1"
 
-  if [ -n "$(git status --porcelain)" ]; then
+  if ! is_unfinished_clone && [ -n "$(git status --porcelain)" ]; then
     skip_local_work "uncommitted changes" "$dest_dir"
   fi
 
@@ -182,6 +203,14 @@ recover_moved_default_branch() {
   local head_ref=""
   head_ref=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null) || return 1
   local default_branch="${head_ref#origin/}"
+
+  if is_unfinished_clone; then
+    git symbolic-ref HEAD "refs/heads/$default_branch"
+    git config "branch.$default_branch.remote" origin
+    git config "branch.$default_branch.merge" "refs/heads/$default_branch"
+    populate_clone "$(git rev-parse "$head_ref")"
+    return
+  fi
 
   local ahead=""
   ahead=$(git rev-list --count "origin/$default_branch..HEAD" 2>/dev/null) || return 1
@@ -329,7 +358,12 @@ cmd_main() {
   # Determine root directory
   root_dir=$(get_root_dir "$root_dir" "$root_specified_explicitly")
   
-  AUDIT=$(git config --type=path --get goget.audit || true)
+  [[ "$root_dir" == /* ]] || root_dir="$PWD/$root_dir"
+
+  # 1 means it is not set. Anything else must not pass for that.
+  local code=0
+  AUDIT=$(git config --type=path --get goget.audit) || code=$?
+  [ "$code" -le 1 ] || fail "Cannot read goget.audit"
 
   # Dispatch to appropriate command
   case "$action" in
@@ -344,7 +378,8 @@ cmd_main() {
       cmd_accept "$git_url" "$root_dir"
       ;;
     "update-checkout")
-      update_existing "$git_url" "$git_url"
+      cd "$git_url"
+      update_checkout || { code=$?; [ "$code" -ne "$EXIT_AUDIT_BROKEN" ] || code=1; exit "$code"; }
       ;;
     "get")
       if [ -z "$git_url" ]; then
@@ -380,7 +415,7 @@ update_existing() {
   pull_log=$(update_checkout) || code=$?
   case "$code" in
     0) return ;;
-    "$EXIT_HELD") exit $EXIT_HELD ;;
+    "$EXIT_HELD" | "$EXIT_LOCAL_WORK") exit "$code" ;;
     "$EXIT_AUDIT_BROKEN") exit 1 ;;
   esac
 
@@ -452,6 +487,7 @@ $clone_log"
     local new=""
     if [ -n "$AUDIT" ] && new=$(git -C "$dest_dir" rev-parse -q --verify HEAD); then
       cd "$dest_dir"
+      git update-ref "$CLONE_REF" "$new"
       local code=0
       (populate_clone "$new") || code=$?
       case "$code" in

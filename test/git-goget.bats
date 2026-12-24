@@ -670,7 +670,6 @@ publish() {
   publish bad
   git -C "$TEST_TEMP_DIR/upstream.git" branch -m main trunk
   git -C "$TEST_TEMP_DIR/upstream.git" symbolic-ref HEAD refs/heads/trunk
-  git config --global fetch.prune true
   run "$SCRIPT_PATH" "$URL"
   [ "$status" -eq 5 ]
   [ "$(git -C "$DEST" symbolic-ref --short HEAD)" = "main" ]
@@ -690,4 +689,122 @@ publish() {
   [ "$status" -eq 0 ]
   [[ "$output" =~ "Held: $DEST" ]] || false
   [ ! -e "$DEST/bad" ]
+}
+
+@test "--update leaves a topic branch where it is" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  git -C "$DEST" switch -q -c topic
+  publish good
+  run "$SCRIPT_PATH" --update
+  [ "$(git -C "$DEST" symbolic-ref --short HEAD)" = "topic" ]
+}
+
+@test "--update works with a relative root" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  publish good
+  cd "$HOME"
+  run "$SCRIPT_PATH" --root src --update
+  [ "$status" -eq 0 ]
+  [ -f "$DEST/good" ]
+}
+
+@test "an audit setting git cannot read fails instead of passing" {
+  setup_audited
+  git config --global goget.audit "~nosuchuser/audit"
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 1 ]
+  [ ! -e "$DEST" ]
+}
+
+@test "an audited fast-forward leaves unrelated uncommitted work alone" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  echo dirty >> "$DEST/README.md"
+  publish good
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 0 ]
+  [ -f "$DEST/good" ]
+  [ "$(tail -1 "$DEST/README.md")" = "dirty" ]
+}
+
+@test "an audited update skips a local commit merged upstream" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  echo one > "$DEST/file"
+  git -C "$DEST" add file
+  git -C "$DEST" commit -q -m "Local commit"
+  publish good
+  git -C "$SEED" fetch -q "$DEST" main
+  git -C "$SEED" cherry-pick FETCH_HEAD > /dev/null
+  echo two > "$SEED/file"
+  git -C "$SEED" commit -q -a -m "Change it again"
+  git -C "$SEED" push -q origin HEAD:main
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$DEST" rev-parse HEAD)" = "$(git -C "$SEED" rev-parse HEAD)" ]
+}
+
+@test "a local commit survives an unrelated upstream history" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  echo local > "$DEST/local"
+  git -C "$DEST" add local
+  git -C "$DEST" commit -q -m "Local commit"
+  git -C "$SEED" checkout -q --orphan fresh
+  git -C "$SEED" commit -q -m "Start over"
+  git -C "$SEED" push -q -f origin HEAD:main
+  git -C "$DEST" fetch -q
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 0 ]
+  [ -f "$DEST/local" ]
+  [ "$(git -C "$DEST" rev-parse HEAD~)" = "$(git -C "$SEED" rev-parse HEAD)" ]
+
+  git -C "$DEST" reflog expire --expire=now --all
+  git -C "$SEED" checkout -q --orphan again
+  git -C "$SEED" commit -q -m "Start over again"
+  git -C "$SEED" push -q -f origin HEAD:main
+  git -C "$DEST" fetch -q
+  git -C "$DEST" reflog expire --expire=now --all
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 4 ]
+  [ -f "$DEST/local" ]
+}
+
+@test "a held clone follows a renamed default branch" {
+  setup_audited
+  enable_audit
+  publish bad
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  git -C "$TEST_TEMP_DIR/upstream.git" branch -m main trunk
+  git -C "$TEST_TEMP_DIR/upstream.git" symbolic-ref HEAD refs/heads/trunk
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  run "$SCRIPT_PATH" --accept "$URL"
+  [ "$status" -eq 0 ]
+  [ -f "$DEST/bad" ]
+  [ "$(git -C "$DEST" status --short --branch)" = "## trunk...origin/trunk" ]
+}
+
+@test "a clone killed during its checkout is finished by the next run" {
+  setup_audited
+  enable_audit
+  publish bad
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  git -C "$SEED" rm -q bad
+  publish good
+  echo partial > "$DEST/good"
+  touch "$DEST/.git/index.lock"
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 0 ]
+  [ -z "$(git -C "$DEST" status --porcelain)" ]
+  [ "$(cat "$DEST/good")" = "good" ]
 }
