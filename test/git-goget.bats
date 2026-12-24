@@ -808,3 +808,17 @@ publish() {
   [ -z "$(git -C "$DEST" status --porcelain)" ]
   [ "$(cat "$DEST/good")" = "good" ]
 }
+
+@test "a held clone checked out by hand keeps its work" {
+  setup_audited
+  enable_audit
+  publish bad
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  git -C "$DEST" checkout -q HEAD -- .
+  echo mine > "$DEST/README.md"
+  git -C "$SEED" rm -q bad
+  publish good
+  run "$SCRIPT_PATH" "$URL"
+  [ "$(cat "$DEST/README.md")" = "mine" ]
+}

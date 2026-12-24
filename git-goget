@@ -25,9 +25,6 @@ EXIT_AUDIT_BROKEN=70
 HELD_REF=refs/goget/held
 BASE_REF=refs/goget/base
 
-# Marks a clone from here on until its first checkout has finished.
-CLONE_REF=refs/goget/clone
-
 # The command from git config goget.audit, and the commit --accept lets through.
 AUDIT=""
 ACCEPTED=""
@@ -107,11 +104,14 @@ audit() {
 clear_held() {
   git update-ref -d "$HELD_REF"
   git update-ref -d "$BASE_REF"
-  git update-ref -d "$CLONE_REF"
+  git config --local --unset goget.unfinished || true
 }
 
+# git clone sets the mark, and the index appears once the checkout has finished,
+# by goget or by hand. After that there may be work to lose.
 is_unfinished_clone() {
-  git rev-parse -q --verify "$CLONE_REF" > /dev/null
+  [ "$(git config --local --get goget.unfinished)" = true ] &&
+    [ ! -e "$(git rev-parse --git-path index)" ]
 }
 
 # Starts over when an earlier run was killed halfway through the checkout.
@@ -119,8 +119,8 @@ populate_clone() {
   local new="$1"
   audit "$PWD" "" "$new"
   rm -f "$(git rev-parse --git-path index.lock)"
-  git read-tree --reset -u "$(git hash-object -t tree /dev/null)" "$new" || return 1
   git update-ref HEAD "$new"
+  git read-tree --reset -u "$(git hash-object -t tree /dev/null)" "$new" || return 1
   clear_held
 }
 
@@ -466,7 +466,7 @@ cmd_get() {
   else
     # Clone the repository
     local clone_log
-    if ! clone_log=$(git clone "$git_url" "$dest_dir" ${AUDIT:+--no-checkout} 2>&1); then
+    if ! clone_log=$(git clone "$git_url" "$dest_dir" ${AUDIT:+--no-checkout -c goget.unfinished=true} 2>&1); then
       # clone fails the same way whether the repository is gone or the transfer
       # broke, so ask ls-remote which of the two it was.
       if ! git ls-remote "$git_url" HEAD > /dev/null 2>&1; then
@@ -487,7 +487,6 @@ $clone_log"
     local new=""
     if [ -n "$AUDIT" ] && new=$(git -C "$dest_dir" rev-parse -q --verify HEAD); then
       cd "$dest_dir"
-      git update-ref "$CLONE_REF" "$new"
       local code=0
       (populate_clone "$new") || code=$?
       case "$code" in
