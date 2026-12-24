@@ -169,6 +169,24 @@ export GIT_GOGET_ROOT=~/workspace
 GIT_GOGET_ROOT=~/temp git goget https://github.com/example/repo
 ```
 
+### Auditing before the checkout
+
+Set `goget.audit` to a program that inspects what was fetched before it reaches the working tree:
+
+```bash
+git config --global goget.audit ~/bin/my-audit
+```
+
+It is called with the checkout directory, the new commit and, for an update, the current commit. It runs outside the checkout and can read the new tree with commands such as `git -C "$1" ls-tree -r "$2"`. Exit status 0 lets the commit through, 1 holds it, and anything else is an error. What it prints is shown.
+
+A held clone has no files checked out, and a held update stays on the commit it was on. `git goget` then exits with 5 and prints how to review it. To check out the commit that was held:
+
+```bash
+git goget --accept <git-url or directory>
+```
+
+With an audit set, local commits are rebased onto the upstream whatever `pull.rebase` says.
+
 ## How it works
 
 `git-goget` automatically:
@@ -211,6 +229,7 @@ therefore reaches the same directory as the plain one.
 | 1 | Something went wrong. The git output follows the message |
 | 3 | The repository could not be reached at all or has no commits yet, and was skipped |
 | 4 | The checkout holds work the remote does not have and was left alone |
+| 5 | The `goget.audit` program held the commit, so it was not checked out |
 
 Codes 3 and 4 exist for callers walking a list of URLs they do not control, such
 as the homepage of every installed gem. Neither is something the caller can act

@@ -12,6 +12,23 @@ EXIT_SKIPPED=3
 # leave it alone instead of counting it as broken.
 EXIT_LOCAL_WORK=4
 
+# Returned when the audit command declines what was fetched. The checkout stays
+# where it was until --accept names it.
+EXIT_HELD=5
+
+# Never leaves the script: a broken audit ends it with 1 like any other error,
+# but must not be mistaken for a pull that failed and can be recovered.
+EXIT_AUDIT_BROKEN=70
+
+# Refs kept only while an update is held: the declined commit, and the upstream
+# commit the checkout was on before the fetch moved the tracking ref.
+HELD_REF=refs/goget/held
+BASE_REF=refs/goget/base
+
+# The command from git config goget.audit, and the commit --accept lets through.
+AUDIT=""
+ACCEPTED=""
+
 trap 'fail "Unexpected error on line $LINENO ($?)"' ERR
 
 # Check if required commands exist
@@ -28,6 +45,108 @@ fail() {
 skip_local_work() {
   echo "Skipped: $1: $2" >&2
   exit $EXIT_LOCAL_WORK
+}
+
+hold() {
+  local dest_dir="$1" old="$2" new="$3" log="$4"
+
+  git -C "$dest_dir" update-ref "$HELD_REF" "$new"
+  {
+    echo "Held: $dest_dir"
+    [ -z "$log" ] || echo "$log"
+    if [ -n "$old" ]; then
+      printf '  review: git -C %q diff %s %s\n' "$dest_dir" "$old" "$new"
+    else
+      printf '  review: git -C %q ls-tree -r %s\n' "$dest_dir" "$new"
+    fi
+    printf '  accept: git goget --accept %q\n' "$dest_dir"
+  } >&2
+  exit $EXIT_HELD
+}
+
+# Runs the audit command outside the checkout, so nothing in the repository can
+# be picked up as its configuration. An empty $old means a new clone. Exit 0
+# passes, 1 declines, and anything else is a broken audit, which must not pass.
+audit() {
+  local dest_dir="$1" old="$2" new="$3"
+
+  [ "$new" != "$ACCEPTED" ] || return 0
+
+  local log="" code=0
+  log=$(cd / && "$AUDIT" "$dest_dir" "$new" ${old:+"$old"} 2>&1) || code=$?
+  case "$code" in
+    0) [ -z "$log" ] || printf '%s\n%s\n' "$dest_dir" "$log" >&2 ;;
+    1) hold "$dest_dir" "$old" "$new" "$log" ;;
+    *)
+      echo "Error: Audit command exited with $code: $AUDIT" >&2
+      [ -z "$log" ] || echo "$log" >&2
+      exit $EXIT_AUDIT_BROKEN
+      ;;
+  esac
+}
+
+clear_held() {
+  git update-ref -d "$HELD_REF"
+  git update-ref -d "$BASE_REF"
+}
+
+# A clone that was held has never been checked out, so it has no index yet.
+populate_clone() {
+  local new="$1"
+  audit "$PWD" "" "$new"
+  git read-tree -m -u "$(git hash-object -t tree /dev/null)" "$new" || return 1
+  git update-ref HEAD "$new"
+  clear_held
+}
+
+# What git pull does, with the audit between the fetch and the checkout. Local
+# commits are rebased onto the upstream.
+audited_pull() {
+  local base="" new="" fork=""
+
+  base=$(git rev-parse -q --verify "$BASE_REF" || git rev-parse -q --verify '@{upstream}') || base=""
+  if [ -z "$ACCEPTED" ]; then
+    git fetch 2>&1 || return 1
+  fi
+  if ! new=$(git rev-parse -q --verify '@{upstream}'); then
+    echo "No upstream branch to update from"
+    return 1
+  fi
+
+  if [ ! -e "$(git rev-parse --git-path index)" ]; then
+    populate_clone "$new"
+    return
+  fi
+
+  if git merge-base --is-ancestor "$new" HEAD; then
+    clear_held
+    return
+  fi
+
+  # The recorded base matters only when the upstream dropped commits this
+  # checkout has. Otherwise the fork point says what is already here.
+  fork=$(git merge-base HEAD "$new") || fork=""
+  if [ -z "$base" ] || ! git merge-base --is-ancestor "$base" HEAD ||
+     { [ -n "$fork" ] && git merge-base --is-ancestor "$base" "$fork"; }; then
+    base="${fork:-$(git rev-parse HEAD)}"
+  fi
+
+  git update-ref "$BASE_REF" "$base"
+  audit "$PWD" "$base" "$new"
+
+  if ! git rebase -q --onto "$new" "$base" 2>&1; then
+    git rebase --abort > /dev/null 2>&1 || true
+    return 1
+  fi
+  clear_held
+}
+
+update_checkout() {
+  if [ -n "$AUDIT" ]; then
+    audited_pull
+  else
+    git pull 2>&1
+  fi
 }
 
 # A pull with no argument fails outright once its upstream branch is gone, which
@@ -52,6 +171,18 @@ recover_moved_default_branch() {
   ahead=$(git rev-list --count "origin/$default_branch..HEAD" 2>/dev/null) || return 1
   if [ "$ahead" != "0" ]; then
     skip_local_work "commits not on the remote" "$dest_dir"
+  fi
+
+  if [ -n "$AUDIT" ]; then
+    if git show-ref -q --verify "refs/heads/$default_branch" &&
+       ! git merge-base --is-ancestor "refs/heads/$default_branch" "$head_ref"; then
+      skip_local_work "commits not on the remote" "$dest_dir"
+    fi
+    audit "$dest_dir" "$(git rev-parse HEAD)" "$(git rev-parse "$head_ref")"
+    # An existing local branch may be anywhere behind, so it is moved, not visited.
+    git switch -q -C "$default_branch" --track "$head_ref" > /dev/null 2>&1 || return 1
+    clear_held
+    return
   fi
 
   git switch "$default_branch" > /dev/null 2>&1 || return 1
@@ -159,6 +290,16 @@ cmd_main() {
         action="update"
         shift
         ;;
+      --accept)
+        action="accept"
+        git_url="${2:-}"
+        shift $(( $# > 1 ? 2 : 1 ))
+        ;;
+      --update-checkout) # internal, one worker of --update
+        action="update-checkout"
+        git_url="$2"
+        shift 2
+        ;;
       *)
         if [[ -z "$action" ]]; then
           action="get"
@@ -172,10 +313,22 @@ cmd_main() {
   # Determine root directory
   root_dir=$(get_root_dir "$root_dir" "$root_specified_explicitly")
   
+  AUDIT=$(git config --type=path --get goget.audit || true)
+
   # Dispatch to appropriate command
   case "$action" in
     "update")
       cmd_update "$root_dir"
+      ;;
+    "accept")
+      if [ -z "$git_url" ]; then
+        cmd_help
+        exit 1
+      fi
+      cmd_accept "$git_url" "$root_dir"
+      ;;
+    "update-checkout")
+      update_existing "$git_url" "$git_url"
       ;;
     "get")
       if [ -z "$git_url" ]; then
@@ -191,6 +344,59 @@ cmd_main() {
   esac
 }
 
+# Prints the directory a URL is cloned to.
+checkout_dir() {
+  local git_url="$1" root_dir="$2"
+  local host_and_repo
+  host_and_repo=$(parse_git_url "$git_url") || exit 1
+  echo "$root_dir/${host_and_repo%%:*}/${host_and_repo#*:}"
+}
+
+update_existing() {
+  local dest_dir="$1" git_url="$2"
+
+  cd "$dest_dir"
+  if ! git rev-parse --git-dir > /dev/null 2>&1; then
+    fail "Directory exists but is not a git repository: $dest_dir"
+  fi
+
+  local pull_log="" code=0
+  pull_log=$(update_checkout) || code=$?
+  case "$code" in
+    0) return ;;
+    "$EXIT_HELD") exit $EXIT_HELD ;;
+    "$EXIT_AUDIT_BROKEN") exit 1 ;;
+  esac
+
+  if is_empty_repository origin; then
+    skip_empty_repository "$git_url"
+  fi
+  code=0
+  (recover_moved_default_branch "$dest_dir") || code=$?
+  case "$code" in
+    0) ;;
+    "$EXIT_HELD" | "$EXIT_LOCAL_WORK") exit "$code" ;;
+    "$EXIT_AUDIT_BROKEN") exit 1 ;;
+    *) fail "Failed to update repository: $dest_dir
+$pull_log" ;;
+  esac
+}
+
+cmd_accept() {
+  local dest_dir="$1" root_dir="$2"
+
+  if [ ! -d "$dest_dir" ]; then
+    dest_dir=$(checkout_dir "$1" "$root_dir")
+  fi
+  [ -d "$dest_dir" ] || fail "No checkout to accept an update for: $dest_dir"
+  dest_dir=$(cd "$dest_dir" && pwd)
+
+  ACCEPTED=$(git -C "$dest_dir" rev-parse -q --verify "$HELD_REF") || fail "Nothing is held in $dest_dir"
+  # The commit was held, so accepting it needs no audit to be configured now.
+  AUDIT="${AUDIT:-false}"
+  update_existing "$dest_dir" "$1"
+}
+
 cmd_get() {
   local git_url="$1"
   local root_dir="$2"
@@ -200,49 +406,16 @@ cmd_get() {
   git_url=${git_url%%#*}
   git_url=${git_url%%\?*}
   
-  # Parse the Git URL to extract host, owner and repo
-  local host_and_repo
-  host_and_repo=$(parse_git_url "$git_url")
-  
-  # Split host and owner/repo
-  local host="${host_and_repo%%:*}"
-  local owner_repo="${host_and_repo#*:}"
+  local dest_dir
+  dest_dir=$(checkout_dir "$git_url" "$root_dir")
+  mkdir -p "$(dirname "$(dirname "$dest_dir")")"
 
-  # Create root directory if it doesn't exist
-  if [ ! -d "$root_dir" ]; then
-    mkdir -p "$root_dir"
-  fi
-
-  # Create host directory if it doesn't exist
-  local host_dir="$root_dir/$host"
-  if [ ! -d "$host_dir" ]; then
-    mkdir -p "$host_dir"
-  fi
-
-  # Destination directory
-  local dest_dir="$host_dir/$owner_repo"
-
-  # Check if directory already exists
   if [ -d "$dest_dir" ]; then
-    cd "$dest_dir"
-    if git rev-parse --git-dir > /dev/null 2>&1; then
-      local pull_log
-      if ! pull_log=$(git pull 2>&1); then
-        if is_empty_repository origin; then
-          skip_empty_repository "$git_url"
-        fi
-        if ! recover_moved_default_branch "$dest_dir"; then
-          fail "Failed to update repository: $dest_dir
-$pull_log"
-        fi
-      fi
-    else
-      fail "Directory exists but is not a git repository: $dest_dir"
-    fi
+    update_existing "$dest_dir" "$git_url"
   else
     # Clone the repository
     local clone_log
-    if ! clone_log=$(git clone "$git_url" "$dest_dir" 2>&1); then
+    if ! clone_log=$(git clone "$git_url" "$dest_dir" ${AUDIT:+--no-checkout} 2>&1); then
       # clone fails the same way whether the repository is gone or the transfer
       # broke, so ask ls-remote which of the two it was.
       if ! git ls-remote "$git_url" HEAD > /dev/null 2>&1; then
@@ -258,6 +431,19 @@ $clone_log"
     if ! git -C "$dest_dir" rev-parse -q --verify HEAD > /dev/null && is_empty_repository "$git_url"; then
       rm -rf "$dest_dir"
       skip_empty_repository "$git_url"
+    fi
+
+    local new=""
+    if [ -n "$AUDIT" ] && new=$(git -C "$dest_dir" rev-parse -q --verify HEAD); then
+      cd "$dest_dir"
+      local code=0
+      (populate_clone "$new") || code=$?
+      case "$code" in
+        0) ;;
+        "$EXIT_HELD") exit $EXIT_HELD ;;
+        "$EXIT_AUDIT_BROKEN") exit 1 ;;
+        *) fail "Failed to check out repository: $dest_dir" ;;
+      esac
     fi
   fi
 }
@@ -309,9 +495,16 @@ cmd_update() {
     fi
 
     echo "$repo_dir"
-    git pull --prune > /dev/null 2>&1
+    if [ -n "$AUDIT" ]; then
+      "$GOGET" --update-checkout "$repo_dir" > /dev/null || [ $? -eq "$EXIT_HELD" ]
+    else
+      git pull --prune > /dev/null 2>&1
+    fi
   }
   export -f update_repo
+  export AUDIT EXIT_HELD
+  GOGET="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  export GOGET
 
   # Find all git repositories and update them in parallel
   find "$root_dir" -type d -name ".git" | \
@@ -330,6 +523,7 @@ USAGE
 OPTIONS
   --root <directory>  Specify the root directory for cloning (overrides git config)
   --update           Update all repositories in the root directory
+  --accept <checkout>  Check out the commit the audit held, given its URL or directory
 
 COMMANDS
   <git-url>     Clone the specified Git repository to <root>/<host>/owner/repo
@@ -373,6 +567,12 @@ SUPPORTED HOSTS
   - gitlab.com
   - bitbucket.org
   - And any other Git hosting service
+
+AUDIT
+  git config goget.audit names a program that inspects what was fetched before it
+  is checked out. It gets the checkout, the new commit and, for an update, the
+  current commit. Exit 0 lets it through and 1 holds it, which git goget reports
+  with exit code 5.
 
 ENVIRONMENT
   GIT_GOGET_ROOT      # Set default root directory (overrides git config)

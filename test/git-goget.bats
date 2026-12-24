@@ -475,3 +475,219 @@ EOF
   [ -d "$HOME/src/github.com/rails/rails" ]
   [ ! -d "$HOME/src/www.github.com" ]
 }
+
+# A checkout of an upstream with one commit, cloned before any audit is set, and
+# an audit that declines a commit whose tree holds a file named "bad".
+setup_audited() {
+  URL="https://github.com/example/audited"
+  DEST="$HOME/src/github.com/example/audited"
+  SEED="$TEST_TEMP_DIR/seed"
+  setup_local_upstream "$URL"
+  git config --global user.name "Test User"
+  git config --global user.email "test@example.com"
+
+  git init -q -b main "$SEED"
+  git -C "$SEED" remote add origin "$TEST_TEMP_DIR/upstream.git"
+  publish README.md
+
+  cat > "$TEST_TEMP_DIR/audit" << 'EOF'
+#!/bin/bash
+echo "$PWD|$*" >> "$HOME/audit.log"
+if git -C "$1" cat-file -e "$2:bad" 2>/dev/null; then
+  echo "  found bad"
+  exit 1
+fi
+EOF
+  chmod +x "$TEST_TEMP_DIR/audit"
+}
+
+enable_audit() {
+  git config --global goget.audit "$TEST_TEMP_DIR/audit"
+}
+
+publish() {
+  echo "$1" > "$SEED/$1"
+  git -C "$SEED" add "$1"
+  git -C "$SEED" commit -q -m "Add $1"
+  git -C "$SEED" push -q origin HEAD:main
+}
+
+@test "audit lets a clone and a fast-forward through" {
+  setup_audited
+  enable_audit
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ -f "$DEST/README.md" ]
+  [ -z "$(git -C "$DEST" status --porcelain)" ]
+
+  old=$(git -C "$DEST" rev-parse HEAD)
+  publish good
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 0 ]
+  [ -f "$DEST/good" ]
+  new=$(git -C "$SEED" rev-parse HEAD)
+  [ "$(tail -1 "$HOME/audit.log")" = "/|$DEST $new $old" ]
+}
+
+@test "audit is not run when nothing is new" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 0 ]
+  [ ! -e "$HOME/audit.log" ]
+}
+
+@test "a declined clone is held without a checkout until accepted" {
+  setup_audited
+  enable_audit
+  publish bad
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  [[ "$output" =~ "found bad" ]] || false
+  [ "$(ls -A "$DEST")" = ".git" ]
+
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  [[ "$output" =~ "found bad" ]] || false
+  [ "$(ls -A "$DEST")" = ".git" ]
+
+  run "$SCRIPT_PATH" --accept "$URL"
+  [ "$status" -eq 0 ]
+  [ -f "$DEST/bad" ]
+  [ -z "$(git -C "$DEST" status --porcelain)" ]
+  [ -z "$(git -C "$DEST" for-each-ref refs/goget)" ]
+}
+
+@test "a held clone is checked out once the upstream is clean again" {
+  setup_audited
+  enable_audit
+  publish bad
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  git -C "$SEED" rm -q bad
+  publish good
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 0 ]
+  [ -f "$DEST/good" ]
+  [ ! -e "$DEST/bad" ]
+  [ "$(git -C "$DEST" rev-parse HEAD)" = "$(git -C "$SEED" rev-parse HEAD)" ]
+}
+
+@test "a declined update stays put until accepted" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  old=$(git -C "$DEST" rev-parse HEAD)
+  publish bad
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  [ "$(git -C "$DEST" rev-parse HEAD)" = "$old" ]
+  [ ! -e "$DEST/bad" ]
+
+  run "$SCRIPT_PATH" --accept "$DEST"
+  [ "$status" -eq 0 ]
+  [ -f "$DEST/bad" ]
+  [ -z "$(git -C "$DEST" for-each-ref refs/goget)" ]
+  run "$SCRIPT_PATH" --accept "$DEST"
+  [ "$status" -eq 1 ]
+}
+
+@test "accepting covers only the commit that was held" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  old=$(git -C "$DEST" rev-parse HEAD)
+  publish bad
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  publish later
+  git -C "$DEST" fetch -q
+  run "$SCRIPT_PATH" --accept "$URL"
+  [ "$status" -eq 5 ]
+  [ "$(git -C "$DEST" rev-parse HEAD)" = "$old" ]
+}
+
+@test "a broken audit fails instead of passing" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  git config --global goget.audit "$TEST_TEMP_DIR/missing"
+  old=$(git -C "$DEST" rev-parse HEAD)
+  publish good
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "Audit command exited with 127" ]] || false
+  [ "$(git -C "$DEST" rev-parse HEAD)" = "$old" ]
+}
+
+@test "an audited update keeps local commits and uncommitted work" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  git config --global rebase.autoStash true
+  echo local > "$DEST/local"
+  git -C "$DEST" add local
+  git -C "$DEST" commit -q -m "Local commit"
+  echo dirty >> "$DEST/README.md"
+  publish good
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 0 ]
+  [ -f "$DEST/good" ]
+  [ "$(git -C "$DEST" log -1 --format=%s)" = "Local commit" ]
+  [ "$(tail -1 "$DEST/README.md")" = "dirty" ]
+}
+
+@test "accepting a rewritten upstream drops the commits it dropped" {
+  setup_audited
+  publish dropped
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  echo local > "$DEST/local"
+  git -C "$DEST" add local
+  git -C "$DEST" commit -q -m "Local commit"
+  git -C "$SEED" reset -q --hard HEAD~
+  echo bad > "$SEED/bad"
+  git -C "$SEED" add bad
+  git -C "$SEED" commit -q -m "Rewrite"
+  git -C "$SEED" push -q -f origin HEAD:main
+
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  run "$SCRIPT_PATH" --accept "$URL"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DEST/dropped" ]
+  [ -f "$DEST/local" ]
+  [ "$(git -C "$DEST" rev-parse HEAD~)" = "$(git -C "$SEED" rev-parse HEAD)" ]
+}
+
+@test "a renamed default branch is audited before it is followed" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  publish bad
+  git -C "$TEST_TEMP_DIR/upstream.git" branch -m main trunk
+  git -C "$TEST_TEMP_DIR/upstream.git" symbolic-ref HEAD refs/heads/trunk
+  git config --global fetch.prune true
+  run "$SCRIPT_PATH" "$URL"
+  [ "$status" -eq 5 ]
+  [ "$(git -C "$DEST" symbolic-ref --short HEAD)" = "main" ]
+  [ ! -e "$DEST/bad" ]
+  run "$SCRIPT_PATH" --accept "$URL"
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$DEST" symbolic-ref --short HEAD)" = "trunk" ]
+  [ -f "$DEST/bad" ]
+}
+
+@test "--update audits every checkout" {
+  setup_audited
+  "$SCRIPT_PATH" "$URL"
+  enable_audit
+  publish bad
+  run "$SCRIPT_PATH" --update
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "Held: $DEST" ]] || false
+  [ ! -e "$DEST/bad" ]
+}
